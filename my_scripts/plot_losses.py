@@ -3,7 +3,7 @@
 Plot training and test losses from a crystalsizer3d train_synthetic .out log.
 
 Usage:
-    python plot_losses.py <logfile.out> [-o output.png]
+    python plot_losses.py <logfile.out> [-o output.png] [--no-batches]
 
 The weights, batch size and number of batches per epoch are read from the log.  
 It also works for a run that is still in progress: epochs that have not finished are left out.
@@ -197,6 +197,9 @@ def main():
                         "(default: next to the log, <logname>_losses.png)")
     p.add_argument("--dpi", type=int, default=150,
                    help="resolution of the PNG (default: 150)")
+    p.add_argument("--no-batches", action="store_true",
+                   help="do not draw the grey per-batch curve; the y axes then "
+                        "scale to the per-epoch curves only (useful for long runs)")
     a = p.parse_args()
 
     args, batches, train_sums, test_means, n_batches, epoch_times = \
@@ -237,8 +240,9 @@ def main():
         """
         Draw one of the six panels.
         """
-        if batch_y:
+        if batch_y and not a.no_batches:
             # grey: one point per LOGGED batch, so its density depends on --log-every-n-batches.
+            # Skipped with --no-batches.
             ax.plot([x for x, _ in batch_y], [y for _, y in batch_y],
                     color=GREY, lw=0.8, zorder=1,
                     label="Average train loss per batch")
