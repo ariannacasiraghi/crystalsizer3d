@@ -273,10 +273,17 @@ def main():
     # ---- panels 2-6: one per loss term ----------------------------------
     for ax, (key, name) in zip(axes.flat[1:], PANELS):
         w = weights[key]
-        title = f"{name} (w = {fmt_w(w)})"
-        if key == "3d" and w == 0:
+        # Does this term appear in the log at all?
+        has_data = any(key in test_means[e] for e in te_epochs)
+        if not has_data:
+            # the network does not predict this quantity (e.g. --train-material false),
+            # so there is nothing to plot and the weight is irrelevant
+            title = f"{name}, not predicted"
+        elif w == 0:
             # the term is still computed and logged, just not optimised
-            title = f"3D vertices, not trained (w = {fmt_w(w)})"
+            title = f"{name}, not trained (w = 0)"
+        else:
+            title = f"{name} (w = {fmt_w(w)})"
         panel(ax,
               title,
               # these are the UNWEIGHTED values; the weight is stated in the title
