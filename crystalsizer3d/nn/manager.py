@@ -481,6 +481,7 @@ class Manager:
                 droppath_prob=params['droppath_prob'],
                 classifier_dropout_prob=params['classifier_dropout_prob'],
                 resize_input=params['resize_input'],
+                fgn_noise_dim=params.get('fgn_noise_dim', 0),
                 **shared_args
             )
         else:
@@ -896,6 +897,8 @@ class Manager:
                 params = [{'params': self.predictor.classifier.parameters(), 'lr': oa.lr_init}, ]
                 if not oa.freeze_pretrained:
                     params.append({'params': self.predictor.model.parameters(), 'lr': oa.lr_pretrained_init})
+                if getattr(self.predictor, 'noise_embed', None) is not None:
+                    params.append({'params': self.predictor.noise_embed.parameters(), 'lr': oa.lr_init})
             else:
                 params = [{'params': self.predictor.parameters(), 'lr': oa.lr_init}, ]
             if self.transcoder_args.use_transcoder and self.transcoder_args.tc_trained_by in ['predictor', 'both']:
