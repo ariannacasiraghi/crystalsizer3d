@@ -63,3 +63,28 @@ class CondBatchNormAct2d(BatchNormAct2d):
         x = self.drop(x)
         x = self.act(x)
         return x
+
+
+def convert_to_cond_bn(module: nn.Module, cond_dim: int) -> int:
+    """
+    Replace every BatchNormAct2d inside module (at any depth) with a CondBatchNormAct2d
+    that starts as an exact copy of it. Returns the number of layers replaced.
+    """
+    n_replaced = 0
+    
+    for name, child in module.named_children():
+        if isinstance(child, BatchNormAct2d) and not isinstance(child, CondBatchNormAct2d):
+            setattr(module, name, CondBatchNormAct2d(child, cond_dim))
+            n_replaced += 1
+        else:
+            n_replaced += convert_to_cond_bn(child, cond_dim) # Recursive step
+    return n_replaced
+
+
+def set_noise_embedding(module: nn.Module, e):
+    """
+    Give the noise embedding e (or None) to every CondBatchNormAct2d inside module.
+    """
+    for m in module.modules():
+        if isinstance(m, CondBatchNormAct2d):
+            m.e = e
