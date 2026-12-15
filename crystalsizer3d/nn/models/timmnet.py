@@ -8,6 +8,7 @@ from timm.data import resolve_model_data_config
 
 from crystalsizer3d.nn.models.basenet import BaseNet
 from crystalsizer3d.nn.models.fcnet import FCLayer
+from crystalsizer3d.nn.models.fgn import convert_to_cond_bn, set_noise_embedding
 
 
 class TimmNet(BaseNet):
@@ -21,6 +22,7 @@ class TimmNet(BaseNet):
             droppath_prob: float = 0.,
             classifier_dropout_prob: float = 0.,
             resize_input: bool = True,
+            fgn_noise_dim: int = 0,
             build_model: bool = True
     ):
         super().__init__(input_shape, output_shape)
@@ -31,6 +33,7 @@ class TimmNet(BaseNet):
         self.classifier_dropout_prob = classifier_dropout_prob
         self.resize_input = resize_input
         self.reshape_dim = None
+        self.fgn_noise_dim = fgn_noise_dim
 
         # Load pretrained model
         model_args = dict(
@@ -47,6 +50,13 @@ class TimmNet(BaseNet):
             del model_args['img_size']
             self.model = timm.create_model(**model_args)
         self.data_config = resolve_model_data_config(self.model)
+
+        # FGN: make every BN layer noise-conditioned and add the shared noise embedding (e = Aε)
+        if self.fgn_noise_dim > 0:
+            n_cond = convert_to_cond_bn(self.model, self.fgn_noise_dim)
+            assert n_cond > 0, 'FGN: no BatchNormAct2d layers found to convert.'
+            self.noise_embed = nn.Linear(self.fgn_noise_dim, self.fgn_noise_dim, bias=False)
+
 
         # Load the image means and stds as used for the pretrained model
         self.register_buffer('img_mean', torch.tensor(self.data_config['mean'])[None, :, None, None])
@@ -129,24 +139,35 @@ class TimmNet(BaseNet):
                 nn.init.xavier_uniform_(m.weight)
                 nn.init.constant_(m.bias, 0)
 
-    def forward(self, x): #AC Forward pass
+    def forward(self, x, eps=None):
         bs = x.shape[0]
 
-        # Expand grayscale to RGB #AC Image converted to 3 channels
+        # FGN: draw one noise vector per sample (unless given), encode it, and give it to all conditional BN layers
+        if self.fgn_noise_dim > 0:
+            if eps is None:
+                eps = torch.randn(bs, self.fgn_noise_dim, device=x.device, dtype=x.dtype)
+            set_noise_embedding(self.model, self.noise_embed(eps))
+
+        # Expand grayscale to RGB
         if x.shape[1] == 1:
             x = x.expand(-1, 3, -1, -1)
 
-        # Resize to required input shape #AC Image resized to match the network backbone's required size 
+        # Resize to required input shape 
         if self.resize_input and x.shape[-1] != self.data_config['input_size'][-1]:
             x = F.interpolate(x, size=self.data_config['input_size'][-2:], mode='bilinear', align_corners=False)
         elif self.reshape_dim:
             x = F.interpolate(x, size=(self.reshape_dim, self.reshape_dim), mode='bilinear', align_corners=False)
 
-        # Normalise #AC Image normalized with the pretrained mean and std
+        # Normalise 
         x = (x - self.img_mean) / self.img_std
 
-        # Get the image embedding #AC Image goes through forward_features, forward_head (pooling only), and classifier 
-        x = self.model.forward_features(x)
+        # Get the image embedding  
+        try:
+            x = self.model.forward_features(x)
+        finally:
+            # FGN: remove the noise again, so it can't leak into a later forward pass
+            if self.fgn_noise_dim > 0:
+                set_noise_embedding(self.model, None)
         x = self.model.forward_head(x, pre_logits=True)
 
         # Feed into classifier
