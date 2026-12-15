@@ -153,6 +153,8 @@ class NetworkArgs(BaseArgs):
                             help='Dropout probability to use before classifier layers.')
         parser.add_argument(f'--{prefix}resize-input', type=str2bool, default=True,
                             help='Resize the input image to the pretrained model input size.')
+        parser.add_argument(f'--{prefix}fgn-noise-dim', type=int, default=0,
+                            help='FGN noise dimension. 0 = OFF (deterministic network).')
 
     @staticmethod
     def extract_hyperparameter_args(args: Namespace) -> dict:
@@ -211,6 +213,8 @@ class NetworkArgs(BaseArgs):
                 'classifier_dropout_prob': args.classifier_dropout_prob,
                 'resize_input': args.resize_input,
             }
+            if args.fgn_noise_dim > 0:
+                hyperparameters['fgn_noise_dim'] = args.fgn_noise_dim
 
         return hyperparameters
 
