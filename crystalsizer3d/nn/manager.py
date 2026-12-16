@@ -131,6 +131,8 @@ class Manager:
         self.runtime_args = runtime_args
         self.dataset_args = dataset_args
         self.network_args = network_args
+        # FGN: number of noise draws (copies) per image in training and testing; 1 = deterministic
+        self.fgn_n_draws = 2 if network_args.hyperparameters.get('fgn_noise_dim', 0) > 0 else 1
         self.generator_args = generator_args
         self.denoiser_args = denoiser_args
         self.keypoint_detector_args = keypoint_detector_args
@@ -1484,6 +1486,20 @@ class Manager:
             k: [vi.to(self.device) for vi in v] if isinstance(v, list) else v.to(self.device)
             for k, v in Y_target.items()
         }
+
+        # FGN: repeat each input image (X_target) N times, with copies adjacent (rows i*N ... i*N+N-1 belong to image i),
+        # so every copy gets its own noise vector ε in the forward pass. 
+        # The labels (Y_target) are repeated the same way, so that row j of the predictions still matches row j of the labels.
+        n_draws = self.fgn_n_draws
+        if n_draws > 1:
+            X_target = X_target.repeat_interleave(n_draws, dim=0)
+            if X_target_clean is not None:
+                X_target_clean = X_target_clean.repeat_interleave(n_draws, dim=0)
+            Y_target = {
+                k: [vi for vi in v for _ in range(n_draws)] if isinstance(v, list)
+                else v.repeat_interleave(n_draws, dim=0)
+                for k, v in Y_target.items()
+            }
 
         # Predict the parameters and calculate losses
         Y_pred = self.predict(X_target)
