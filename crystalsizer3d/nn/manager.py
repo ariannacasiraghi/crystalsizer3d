@@ -970,6 +970,9 @@ class Manager:
         if self.dataset_args.train_3d:
             metric_keys.append('losses/3d')
             metric_keys.append('3d/l_vertices')
+            if self.fgn_n_draws > 1:
+                metric_keys.append('3d/es')
+                metric_keys.append('3d/spread')
         if self.dataset_args.train_material:
             metric_keys.append('losses/material')
         if self.dataset_args.train_light:
@@ -2295,6 +2298,28 @@ class Manager:
 
         return loss, stats
 
+    @staticmethod
+    def _nn_vertex_distance(
+            v_a: Tensor,
+            nv_a: Tensor,
+            v_b: Tensor,
+            nv_b: Tensor
+    ) -> Tensor:
+        """
+        Symmetric nearest-neighbour distance between two batches of padded vertex sets.
+        Returns one value per row, shape (B,). Same computation as the original l_vertices, without the batch mean.
+        """
+        dists = torch.cdist(v_a, v_b)  # (B, Va, Vb)
+        mask_a = torch.arange(v_a.shape[1], device=v_a.device)[None, :] < nv_a[:, None]  # (B, Va)
+        mask_b = torch.arange(v_b.shape[1], device=v_b.device)[None, :] < nv_b[:, None]  # (B, Vb)
+        valid = mask_a[:, :, None] & mask_b[:, None, :]
+        dists = torch.where(valid, dists, torch.full_like(dists, 1e8))
+        d = torch.cat([dists.amin(dim=1), dists.amin(dim=2)], dim=1)
+        d = torch.where(d > 1e7, torch.zeros_like(d), d)
+        
+        # Return the mean distance over valid entries, one value per batch row
+        return d.sum(dim=1) / (d > 0).sum(dim=1).clip(1)
+
     def _calculate_3d_losses(
             self,
             Y_pred: Dict[str, Tensor],
@@ -2334,35 +2359,28 @@ class Manager:
             for v in Y_target['vertices']
         ])
 
-        # Calculate pairwise distances
-        dists = torch.cdist(v_pred, v_target)
+        # Nearest-neighbour vertex distance between each prediction and its target, one value per row
+        d_vt = self._nn_vertex_distance(v_pred, nv_pred, v_target, nv_target)
+        l_vertices = d_vt.mean()  # mean single-draw error (comparable with the baseline)
 
-        # Create masks for valid vertices
-        mask_pred = ((torch.arange(v_pred.shape[1], device=v_pred.device)
-                      .expand(v_pred.shape[0], -1) < nv_pred.unsqueeze(1))
-                     .unsqueeze(2).expand_as(dists))
-        mask_target = ((torch.arange(v_target.shape[1], device=v_target.device)
-                        .expand(v_target.shape[0], -1) < nv_target.unsqueeze(1))
-                       .unsqueeze(1).expand_as(dists))
-
-        # Set large distances for dummy vertices
-        dists = torch.where(
-            mask_pred & mask_target,
-            dists,
-            torch.ones_like(dists) * 1e8
-        )
-
-        # Get the minimum distances between the predicted and target vertices (in both directions)
-        min_dists1 = dists.amin(dim=1)
-        min_dists2 = dists.amin(dim=2)
-        d = torch.cat([min_dists1, min_dists2], dim=1)
-
-        # Ensure any dummy large distances are ignored
-        invalid_idxs = d > 1e7
-        d[invalid_idxs] = 0
-
-        # Calculate the average minimum distance per vertex
-        l_vertices = (d.sum(dim=1) / (d > 0).sum(dim=1).clip(1)).mean()
+        # FGN: fair energy score over the N draws of each image (rows i*N ... i*N+N-1 belong to image i)
+        n = self.fgn_n_draws
+        if n > 1:
+            B = len(d_vt) // n
+            v_p = v_pred.reshape(B, n, v_pred.shape[1], 3)
+            nv_p = nv_pred.reshape(B, n)
+            accuracy = d_vt.reshape(B, n).mean(dim=1) # mean distance from the draws to the target, shape (B,): E‖X − y‖
+            pair_sum = 0.
+            n_pairs = 0
+            for i in range(n):
+                for j in range(i + 1, n):
+                    pair_sum = pair_sum + self._nn_vertex_distance(v_p[:, i], nv_p[:, i], v_p[:, j], nv_p[:, j])
+                    n_pairs += 1
+            spread = pair_sum / n_pairs  # mean distance between draws, shape (B,): E‖X − X′‖
+            l_mindists = (accuracy - 0.5 * spread).mean() # loss: E‖X − y‖ − 0.5*E‖X − X′‖
+        else:
+            spread = None # no spread term for one draw
+            l_mindists = l_vertices
 
         # Calculate the sinkhorn loss
         sinkhorn_loss = SamplesLoss('sinkhorn', p=2, blur=0.01)
@@ -2392,7 +2410,7 @@ class Manager:
             torch.zeros_like(undershoot)
         ).mean()
 
-        loss = self.optimiser_args.w_3d_v_mindists * l_vertices \
+        loss = self.optimiser_args.w_3d_v_mindists * l_mindists \
                + self.optimiser_args.w_3d_v_sinkhorn * l_vertices_sinkhorn \
                + self.optimiser_args.w_3d_overshoot * l_overshoot \
                + self.optimiser_args.w_3d_undershoot * l_undershoot
@@ -2404,6 +2422,10 @@ class Manager:
             '3d/l_undershoot': l_undershoot.item(),
             'losses/3d': loss.item()
         }
+
+        if spread is not None:
+            stats['3d/es'] = l_mindists.item() # energy score
+            stats['3d/spread'] = spread.mean().item() #spread
 
         return loss, stats
 
