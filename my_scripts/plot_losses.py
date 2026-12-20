@@ -75,9 +75,17 @@ PANELS = [
     ("transformation", "Transformation"),
     ("material", "Material"),
     ("light", "Light"),
-    ("3d", "3D vertices"),
+    ("3d", "3D loss"),
 ]
 
+# Extra 3D quantities, plotted in the bottom row but NOT added to the total loss.
+# 3d/l_vertices: mean vertex error of a single prediction (in FGN runs, of a single random draw).
+# 3d/es and 3d/spread: logged only in FGN runs.
+DIAGNOSTICS = [
+    ("3d/l_vertices", "3D vertex error (single draw)"),
+    ("3d/es", "Energy score"),
+    ("3d/spread", "Spread between draws"),
+]
 
 # ------------------------------------------------------------------ parsing
 
@@ -95,6 +103,12 @@ RE_TRAIN_SUM = re.compile(r"Train losses/(\w+):\s+([-\d.Ee+]+)")
 
 # "Test losses/distances: 1.1520E-01"   -> already a MEAN over test batches
 RE_TEST_MEAN = re.compile(r"Test losses/(\w+):\s+([-\d.Ee+]+)")
+
+# The same three line types for the "3d/<name>" metrics (no "losses/" prefix).
+# The key is kept whole, e.g. "3d/es", so it cannot clash with the "3d" of "losses/3d".
+RE_DIAG_TERM = re.compile(r"(3d/\w+):\s+([-\d.Ee+]+)")
+RE_DIAG_TRAIN_SUM = re.compile(r"Train (3d/\w+):\s+([-\d.Ee+]+)")
+RE_DIAG_TEST_MEAN = re.compile(r"Test (3d/\w+):\s+([-\d.Ee+]+)")
 
 # "Time per epoch: 0:01:46.565834"      -> hours, minutes, seconds
 RE_EPOCH_TIME = re.compile(r"Time per epoch:\s+(\d+):(\d+):([\d.]+)")
@@ -149,6 +163,7 @@ def parse_log(path: Path):
             n_batches[epoch] = nb       # needed later to turn sums into means
             # every "losses/<term>: <value>" pair on this line
             terms = {k: float(v) for k, v in RE_TERM.findall(line)}
+            terms.update({k: float(v) for k, v in RE_DIAG_TERM.findall(line)})
             # x position: epoch 1 batch 7 of 25 -> 0 + 7/25 = 0.28, so the
             # grey curve runs continuously across the whole run.
             batches.append(((epoch - 1) + int(b.group(3)) / nb,
@@ -162,6 +177,10 @@ def parse_log(path: Path):
         for key, value in RE_TRAIN_SUM.findall(line):
             train_sums[epoch][key] = float(value)
         for key, value in RE_TEST_MEAN.findall(line):
+            test_means[epoch][key] = float(value)
+        for key, value in RE_DIAG_TRAIN_SUM.findall(line):
+            train_sums[epoch][key] = float(value)
+        for key, value in RE_DIAG_TEST_MEAN.findall(line):
             test_means[epoch][key] = float(value)
 
         # --- "Time per epoch", useful for projecting the full run ---------
@@ -232,9 +251,9 @@ def main():
         return sum(weights[k] * d[k] for k, _ in PANELS if k in d)
 
     # ---- the figure ------------------------------------------------------
-    fig, axes = plt.subplots(2, 3, figsize=(15, 7.5))
-    fig.subplots_adjust(hspace=0.45, wspace=0.22,
-                        left=0.05, right=0.985, top=0.93, bottom=0.09)
+    fig, axes = plt.subplots(3, 3, figsize=(15, 11))
+    fig.subplots_adjust(hspace=0.5, wspace=0.22,
+                        left=0.05, right=0.985, top=0.95, bottom=0.06)
 
     def panel(ax, title, batch_y, train_y, test_y):
         """
@@ -291,6 +310,17 @@ def main():
               [train_means[e][key] for e in tr_epochs if key in train_means[e]],
               [test_means[e][key] for e in te_epochs if key in test_means[e]])
 
+    # ---- panels 7-9: extra 3D quantities (not part of the total) ----------
+    for ax, (key, name) in zip(axes.flat[1 + len(PANELS):], DIAGNOSTICS):
+        has_data = any(key in test_means[e] for e in te_epochs)
+        # e.g. 3d/es in a run without FGN
+        title = name if has_data else f"{name}, not logged"
+        panel(ax,
+            title,
+            [(x, t[key]) for x, _, t in batches if key in t],
+            [train_means[e][key] for e in tr_epochs if key in train_means[e]],
+            [test_means[e][key] for e in te_epochs if key in test_means[e]])
+
     # ---- save ------------------------------------------------------------
     out = a.output or a.logfile.with_name(a.logfile.stem + "_losses.png")
     fig.savefig(out, dpi=a.dpi)
@@ -318,6 +348,9 @@ def main():
                 print(f"  {name:<16} {test_means[last][key]:.4f}")
         print(f"  {'TOTAL (weighted)':<16} "
               f"{weighted_total(test_means[last]):.4f}")
+        for key, name in DIAGNOSTICS:
+            if key in test_means[last]:
+                print(f"  {name:<30} {test_means[last][key]:.4f}")
 
 # Runs only when the file is executed directly, not when it is imported from another script.
 if __name__ == "__main__":
