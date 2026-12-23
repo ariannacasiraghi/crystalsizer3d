@@ -180,7 +180,7 @@ class Manager:
             return self.ds
         elif name in ['train_loader', 'test_loader']:
             self.train_loader, self.test_loader = self._init_data_loaders()
-            return self.train_loader
+            return getattr(self, name) #AC return the loader that was requested (before, it was always train_loader)
         elif name == 'crystal_generator':
             self.crystal_generator = self._init_crystal_generator()
             return self.crystal_generator
