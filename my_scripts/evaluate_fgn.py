@@ -1,12 +1,15 @@
 """
 FGN evaluation: compute probabilistic metrics on the predicted vertices, given K draws per test image.
 """
+from argparse import ArgumentParser, Namespace
+from pathlib import Path
 from typing import Dict
 
 import torch
 from scipy.stats import spearmanr
 from torch import Tensor
 
+from crystalsizer3d import USE_CUDA, logger
 from crystalsizer3d.nn.manager import Manager
 
 
@@ -68,3 +71,58 @@ def summarise(m: Dict[str, Tensor]) -> Dict[str, float]:
     else:
         out['spread_error_corr'] = float('nan')  # no spread (e.g. deterministic model)
     return out
+
+
+def get_args() -> Namespace:
+    """
+    Parse command line arguments.
+    """
+    parser = ArgumentParser(description='Evaluate a trained predictor (FGN or deterministic) on the synthetic test set.')
+    parser.add_argument('--model-path', type=Path, required=True,
+                        help='Run file <id>_<created>.json, in the folder that also contains <id>/snapshots/.')
+    parser.add_argument('--dataset-path', type=Path, default=None,
+                        help='Dataset folder, if different from the one stored in the run file.')
+    parser.add_argument('--batch-size', type=int, default=32,
+                        help='Test images per batch. Incomplete last batches are dropped, so use a divisor of 20000.')
+    parser.add_argument('--n-workers', type=int, default=4,
+                        help='Data loader workers (0 for quick local checks).')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='Fixes the test-set order and the noise draws.')
+    return parser.parse_args()
+
+
+def load_manager(args: Namespace) -> Manager:
+    """
+    Load a trained run from its JSON file and put the predictor in evaluation mode.
+    """
+    args_changes = {
+        'runtime_args': {
+            'use_gpu': USE_CUDA,
+            'batch_size': args.batch_size,
+            'n_dataloader_workers': args.n_workers,
+            'seed': args.seed,
+        },
+    }
+    
+    if args.dataset_path is not None:
+        args_changes['dataset_args'] = {'dataset_path': args.dataset_path}
+
+    manager = Manager.load(
+        model_path=args.model_path,
+        args_changes=args_changes,
+        save_dir=args.model_path.parent,
+        print_networks=False,
+    )
+    manager.predictor.eval()  # The first access builds the network, loads the weights of the latest snapshot, and sets eval mode
+    return manager
+
+def main():
+    args = get_args()
+    manager = load_manager(args)
+    fgn_noise_dim = manager.network_args.hyperparameters.get('fgn_noise_dim', 0)
+    logger.info(f'Loaded {args.model_path.name}: epoch {manager.checkpoint.epoch}, fgn_noise_dim = {fgn_noise_dim}.')
+    logger.info(f'Test set: {len(manager.test_loader.dataset)} images, {len(manager.test_loader)} batches.')
+
+
+if __name__ == '__main__':
+    main()
