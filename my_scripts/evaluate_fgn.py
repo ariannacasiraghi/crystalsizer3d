@@ -1,16 +1,19 @@
 """
-FGN evaluation: compute probabilistic metrics on the predicted vertices, given K draws per test image.
+FGN evaluation: load a trained predictor (FGN or deterministic), draw K samples per test image,
+and compute probabilistic metrics on the predicted vertices.
 """
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from scipy.stats import spearmanr
 from torch import Tensor
 
 from crystalsizer3d import USE_CUDA, logger
 from crystalsizer3d.nn.manager import Manager
+from crystalsizer3d.util.polyhedron import calculate_polyhedral_vertices
 
 
 def pairwise_draw_distances(v: Tensor, nv: Tensor) -> Tensor:
@@ -58,7 +61,7 @@ def summarise(m: Dict[str, Tensor]) -> Dict[str, float]:
     """
     Reduce each per-image metric to a scalar for the whole test set.
     m: output of per_image_metrics, with the batches already joined, so each tensor has shape (n_images,).
-    Returns the mean of each metric over the N images, plus:
+    Returns the mean of each metric over the n_images images, plus:
         1. spread_skill_ratio: mean spread / mean err_draw
         2. spread_error_corr: Spearman correlation between spread and err_medoid across images
     """
@@ -71,6 +74,90 @@ def summarise(m: Dict[str, Tensor]) -> Dict[str, float]:
     else:
         out['spread_error_corr'] = float('nan')  # no spread (e.g. deterministic model)
     return out
+
+
+def pad_vertex_sets(vs: List[Tensor]) -> Tuple[Tensor, Tensor]:
+    """
+    Stack vertex sets of different sizes into one zero-padded tensor.
+    vs: list of n tensors of shape (V_i, 3). Returns v: (n, V_max, 3) and nv: (n,) number of valid vertices.
+    """
+    nv = torch.tensor([len(v) for v in vs], device=vs[0].device)
+    v_max = int(nv.max())
+    v = torch.stack([F.pad(vi, (0, 0, 0, v_max - len(vi))) for vi in vs])
+    return v, nv
+
+
+def predicted_vertices(manager: Manager, Y_pred: Dict[str, Tensor]) -> Tuple[Tensor, Tensor]:
+    """
+    Turn predicted parameters into padded 3D vertices.
+    Same computation as at the start of Manager._calculate_3d_losses. If changes are needed, change them both. 
+    Returns v: (B, V, 3) and nv: (B,).
+    """
+    distances = manager.ds.prep_distances(
+        distance_vals=Y_pred['distances'],
+        switches=Y_pred['distance_switches'] if 'distance_switches' in Y_pred else None,
+        normalise=manager.dataset_args.train_scale
+    )
+    origin = Y_pred['transformation'][:, :3]
+    if manager.dataset_args.train_scale:
+        scale = Y_pred['transformation'][:, 3]
+        rotation = Y_pred['transformation'][:, 4:]
+    else:
+        scale = torch.ones(len(origin), device=manager.device)
+        rotation = Y_pred['transformation'][:, 3:]
+    v, _, nv, _ = calculate_polyhedral_vertices(
+        distances=distances,
+        origin=origin,
+        scale=scale,
+        rotation=rotation,
+        symmetry_idx=manager.crystal.symmetry_idx if manager.ds.dataset_args.asymmetry is None else None,
+        plane_normals=manager.crystal.N,
+    )
+    return v, nv
+
+
+@torch.no_grad()
+def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None) -> Dict[str, Tensor]:
+    """
+    Draw n_samples (K) predictions per test image and compute the per-image metrics.
+    Returns a dict with one tensor of shape (n_images,) per metric.
+    """
+    n_batches = len(manager.test_loader) if max_batches is None else min(max_batches, len(manager.test_loader))
+    per_batch = []
+    for i, data in enumerate(manager.test_loader):
+        if i >= n_batches:
+            break
+        _, _, X_aug, _, X_clean_aug, Y_target = data
+        X = X_clean_aug if manager.dataset_args.use_clean_images else X_aug  # as in _process_batch_predictor
+        X = X.to(manager.device)
+
+        # Target vertices, padded: (B, V_t, 3) and (B,)
+        v_t, nv_t = pad_vertex_sets([v.to(manager.device) for v in Y_target['vertices']])
+
+        # K draws: each forward pass gives every image a new noise vector (identical draws if FGN is off)
+        v_draws, nv_draws = [], []
+        for _ in range(n_samples):
+            v_k, nv_k = predicted_vertices(manager, manager.predict(X))
+            v_draws.append(v_k)
+            nv_draws.append(nv_k)
+
+        # Pad all draws to the same number of vertices: v (B, K, V, 3), nv (B, K)
+        v_max = max(v_k.shape[1] for v_k in v_draws)
+        v = torch.stack([F.pad(v_k, (0, 0, 0, v_max - v_k.shape[1])) for v_k in v_draws], dim=1)
+        nv = torch.stack(nv_draws, dim=1)
+
+        # Distances: draw to target (B, K) and draw to draw (B, K, K)
+        d_vt = torch.stack([
+            Manager._nn_vertex_distance(v[:, k], nv[:, k], v_t, nv_t) for k in range(n_samples)
+        ], dim=1)
+        d_pp = pairwise_draw_distances(v, nv)
+        per_batch.append(per_image_metrics(d_vt, d_pp))
+
+        if (i + 1) % 50 == 0 or i + 1 == n_batches:
+            logger.info(f'Batch {i + 1}/{n_batches}')
+
+    # Join the batches: one tensor of shape (n_images,) per metric
+    return {k: torch.cat([m[k] for m in per_batch]).cpu() for k in per_batch[0]}
 
 
 def get_args() -> Namespace:
@@ -88,6 +175,10 @@ def get_args() -> Namespace:
                         help='Data loader workers (0 for quick local checks).')
     parser.add_argument('--seed', type=int, default=0,
                         help='Fixes the test-set order and the noise draws.')
+    parser.add_argument('--n-samples', type=int, default=32,
+                        help='K: number of draws per test image.')
+    parser.add_argument('--max-batches', type=int, default=None,
+                        help='Evaluate only the first batches (quick checks). Default: the whole test set.')
     return parser.parse_args()
 
 
@@ -103,7 +194,7 @@ def load_manager(args: Namespace) -> Manager:
             'seed': args.seed,
         },
     }
-    
+
     if args.dataset_path is not None:
         args_changes['dataset_args'] = {'dataset_path': args.dataset_path}
 
@@ -116,12 +207,20 @@ def load_manager(args: Namespace) -> Manager:
     manager.predictor.eval()  # The first access builds the network, loads the weights of the latest snapshot, and sets eval mode
     return manager
 
+
 def main():
     args = get_args()
     manager = load_manager(args)
     fgn_noise_dim = manager.network_args.hyperparameters.get('fgn_noise_dim', 0)
     logger.info(f'Loaded {args.model_path.name}: epoch {manager.checkpoint.epoch}, fgn_noise_dim = {fgn_noise_dim}.')
     logger.info(f'Test set: {len(manager.test_loader.dataset)} images, {len(manager.test_loader)} batches.')
+    logger.info(f'Drawing K = {args.n_samples} samples per test image.')
+
+    metrics = evaluate(manager, n_samples=args.n_samples, max_batches=args.max_batches)
+    summary = summarise(metrics)
+    logger.info(f'Evaluated {len(metrics["es"])} images.')
+    for k, v in summary.items():
+        logger.info(f'{k}: {v:.6f}')
 
 
 if __name__ == '__main__':
