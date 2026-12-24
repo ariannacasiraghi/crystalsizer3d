@@ -2309,7 +2309,7 @@ class Manager:
         Symmetric nearest-neighbour distance between two batches of padded vertex sets.
         Returns one value per row, shape (B,). Same computation as the original l_vertices, without the batch mean.
         """
-        dists = torch.cdist(v_a, v_b)  # (B, Va, Vb)
+        dists = torch.cdist(v_a, v_b, compute_mode='donot_use_mm_for_euclid_dist')  # (B, Va, Vb), exact: d(x, x) = 0
         mask_a = torch.arange(v_a.shape[1], device=v_a.device)[None, :] < nv_a[:, None]  # (B, Va)
         mask_b = torch.arange(v_b.shape[1], device=v_b.device)[None, :] < nv_b[:, None]  # (B, Vb)
         valid = mask_a[:, :, None] & mask_b[:, None, :]
