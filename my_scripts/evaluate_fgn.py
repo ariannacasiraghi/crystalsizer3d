@@ -2,10 +2,13 @@
 FGN evaluation: load a trained predictor (FGN or deterministic), draw K samples per test image,
 and compute probabilistic metrics on the predicted vertices.
 """
+import json
+import time
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.stats import spearmanr
@@ -90,7 +93,7 @@ def pad_vertex_sets(vs: List[Tensor]) -> Tuple[Tensor, Tensor]:
 def predicted_vertices(manager: Manager, Y_pred: Dict[str, Tensor]) -> Tuple[Tensor, Tensor]:
     """
     Turn predicted parameters into padded 3D vertices.
-    Same computation as at the start of Manager._calculate_3d_losses. If changes are needed, change them both. 
+    Same computation as at the start of Manager._calculate_3d_losses. If changes are needed, change them both.
     Returns v: (B, V, 3) and nv: (B,).
     """
     distances = manager.ds.prep_distances(
@@ -117,17 +120,19 @@ def predicted_vertices(manager: Manager, Y_pred: Dict[str, Tensor]) -> Tuple[Ten
 
 
 @torch.no_grad()
-def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None) -> Dict[str, Tensor]:
+def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None) -> Tuple[Dict[str, Tensor], List[str]]:
     """
     Draw n_samples (K) predictions per test image and compute the per-image metrics.
-    Returns a dict with one tensor of shape (n_images,) per metric.
+    Returns a dict with one tensor of shape (n_images,) per metric, and the image file names in the same order.
     """
     n_batches = len(manager.test_loader) if max_batches is None else min(max_batches, len(manager.test_loader))
     per_batch = []
+    image_names = []
     for i, data in enumerate(manager.test_loader):
         if i >= n_batches:
             break
-        _, _, X_aug, _, X_clean_aug, Y_target = data
+        items, _, X_aug, _, X_clean_aug, Y_target = data
+        image_names.extend(Path(item['image']).name for item in items)  # identifies each image (the loader shuffles)
         X = X_clean_aug if manager.dataset_args.use_clean_images else X_aug  # as in _process_batch_predictor
         X = X.to(manager.device)
 
@@ -157,7 +162,44 @@ def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None
             logger.info(f'Batch {i + 1}/{n_batches}')
 
     # Join the batches: one tensor of shape (n_images,) per metric
-    return {k: torch.cat([m[k] for m in per_batch]).cpu() for k in per_batch[0]}
+    metrics = {k: torch.cat([m[k] for m in per_batch]).cpu() for k in per_batch[0]}
+    return metrics, image_names
+
+
+def save_results(
+        args: Namespace,
+        metrics: Dict[str, Tensor],
+        image_names: List[str],
+        summary: Dict[str, float]
+):
+    """
+    Save the test-set summary (JSON) and the per-image metrics (NPZ) to args.out_dir.
+    File names start with the run file name and K, so results of different runs and K do not overwrite each other.
+    """
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f'{args.model_path.stem}_K{args.n_samples}_seed{args.seed}'
+    if args.max_batches is not None:
+        stem += f'_maxb{args.max_batches}'  # quick checks get their own files
+
+    record = {
+        'created': time.strftime('%Y%m%d%H%M'),
+        'model_path': str(args.model_path),
+        'n_samples': args.n_samples,
+        'seed': args.seed,
+        'batch_size': args.batch_size,
+        'max_batches': args.max_batches,
+        'n_images': len(image_names),
+        'summary': summary,
+    }
+    with open(args.out_dir / f'{stem}_summary.json', 'w') as f:
+        json.dump(record, f, indent=4)
+
+    np.savez(
+        args.out_dir / f'{stem}_per_image.npz',
+        image_names=np.array(image_names),
+        **{k: v.numpy() for k, v in metrics.items()}
+    )
+    logger.info(f'Saved results to {args.out_dir / stem}_*.')
 
 
 def get_args() -> Namespace:
@@ -179,6 +221,8 @@ def get_args() -> Namespace:
                         help='K: number of draws per test image.')
     parser.add_argument('--max-batches', type=int, default=None,
                         help='Evaluate only the first batches (quick checks). Default: the whole test set.')
+    parser.add_argument('--out-dir', type=Path, default=None,
+                        help='Folder for the results (outside the repo). Default: results are only printed.')
     return parser.parse_args()
 
 
@@ -216,11 +260,14 @@ def main():
     logger.info(f'Test set: {len(manager.test_loader.dataset)} images, {len(manager.test_loader)} batches.')
     logger.info(f'Drawing K = {args.n_samples} samples per test image.')
 
-    metrics = evaluate(manager, n_samples=args.n_samples, max_batches=args.max_batches)
+    metrics, image_names = evaluate(manager, n_samples=args.n_samples, max_batches=args.max_batches)
     summary = summarise(metrics)
-    logger.info(f'Evaluated {len(metrics["es"])} images.')
+    logger.info(f'Evaluated {len(image_names)} images.')
     for k, v in summary.items():
         logger.info(f'{k}: {v:.6f}')
+
+    if args.out_dir is not None:
+        save_results(args, metrics, image_names, summary)
 
 
 if __name__ == '__main__':
