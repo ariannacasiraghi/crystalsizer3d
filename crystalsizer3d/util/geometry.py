@@ -680,3 +680,39 @@ def canonicalise_origin(
         new_distances = to_numpy(new_distances)
 
     return origin, new_distances
+
+
+def sphere_directions(m: int, device: Union[torch.device, str] = 'cpu') -> Tensor:
+    """
+    Return m unit vectors spread almost evenly over the sphere (Fibonacci spiral), shape (m, 3).
+    There is no randomness: the same m always gives the same directions.
+    """
+    i = torch.arange(m, device=device) + 0.5
+    polar = torch.acos(1 - 2 * i / m)
+    azimuth = np.pi * (1 + 5**0.5) * i
+    return torch.stack([
+        torch.cos(azimuth) * torch.sin(polar),
+        torch.sin(azimuth) * torch.sin(polar),
+        torch.cos(polar)
+    ], dim=1)
+
+
+def support_function(v: Tensor, nv: Tensor, u: Tensor) -> Tensor:
+    """
+    Support function of each crystal: h(u) = max over its vertices of v·u.
+    v: (B, V, 3) padded vertices, nv: (B,) number of valid vertices, u: (M, 3) unit directions.
+    Returns h: (B, M), one vector of fixed length M per crystal.
+    """
+    proj = v @ u.T  # (B, V, M): v·u for every vertex and direction
+    valid = torch.arange(v.shape[1], device=v.device)[None, :] < nv[:, None]  # (B, V)
+    proj = proj.masked_fill(~valid[:, :, None], -torch.inf)  # padded vertices can never be the maximum
+    return proj.amax(dim=1)
+
+
+def support_distance(h_a: Tensor, h_b: Tensor) -> Tensor:
+    """
+    Root-mean-square difference between two batches of support functions, both (B, M).
+    This is a Euclidean distance, as the energy score needs. Returns one value per row, shape (B,).
+    """
+    # vector_norm has a finite gradient (0) when the two are identical; sqrt(mean(...)) would give NaN
+    return torch.linalg.vector_norm(h_a - h_b, dim=1) / h_a.shape[1]**0.5
