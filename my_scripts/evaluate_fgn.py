@@ -16,29 +16,31 @@ from torch import Tensor
 
 from crystalsizer3d import USE_CUDA, logger
 from crystalsizer3d.nn.manager import Manager
+from crystalsizer3d.util.geometry import sphere_directions, support_distance, support_function
 from crystalsizer3d.util.polyhedron import calculate_polyhedral_vertices
 
 
-def pairwise_draw_distances(v: Tensor, nv: Tensor) -> Tensor:
+def pairwise_draw_distances(h: Tensor) -> Tensor:
     """
     Compute distances between the K draws of each image.
-    v: (B, K, V, 3) padded vertices, nv: (B, K) number of valid vertices.
+    h: (B, K, M) support functions of the draws.
     Returns d_pp: (B, K, K), which is symmetric and with diagonal elements = zero.
     """
-    B, K = nv.shape
-    d_pp = torch.zeros(B, K, K, device=v.device)
+    B, K, _ = h.shape
+    d_pp = torch.zeros(B, K, K, device=h.device)
     for i in range(K):
         for j in range(i + 1, K):
-            d = Manager._nn_vertex_distance(v[:, i], nv[:, i], v[:, j], nv[:, j])
+            d = support_distance(h[:, i], h[:, j])
             d_pp[:, i, j] = d
             d_pp[:, j, i] = d
     return d_pp
 
 
-def per_image_metrics(d_vt: Tensor, d_pp: Tensor) -> Dict[str, Tensor]:
+def per_image_metrics(d_vt: Tensor, d_pp: Tensor, d_vt_nn: Tensor) -> Dict[str, Tensor]:
     """
-    d_vt: (B, K) distance from each draw to the target.
-    d_pp: (B, K, K) distances between draws.
+    d_vt: (B, K) support-function distance from each draw to the target.
+    d_pp: (B, K, K) support-function distances between draws.
+    d_vt_nn: (B, K) nearest-neighbour vertex distance from each draw to the target (the paper's L_v).
     Returns a dict with one tensor of shape (B,) per metric.
     """
     B, K = d_vt.shape
@@ -57,6 +59,9 @@ def per_image_metrics(d_vt: Tensor, d_pp: Tensor) -> Dict[str, Tensor]:
         'err_best': err_best,
         'spread': spread,
         'es': es,
+        # Old vertex error (_nn), only for the comparison with the baseline runs and the paper
+        'err_draw_nn': d_vt_nn.mean(dim=1),
+        'err_medoid_nn': d_vt_nn.gather(1, k_med[:, None]).squeeze(1),  # same medoid as above
     }
 
 
@@ -126,6 +131,7 @@ def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None
     Returns a dict with one tensor of shape (n_images,) per metric, and the image file names in the same order.
     """
     n_batches = len(manager.test_loader) if max_batches is None else min(max_batches, len(manager.test_loader))
+    u = sphere_directions(manager.fgn_n_directions, device=manager.device)  # (M, 3), same directions as in training
     per_batch = []
     image_names = []
     for i, data in enumerate(manager.test_loader):
@@ -151,12 +157,19 @@ def evaluate(manager: Manager, n_samples: int, max_batches: Optional[int] = None
         v = torch.stack([F.pad(v_k, (0, 0, 0, v_max - v_k.shape[1])) for v_k in v_draws], dim=1)
         nv = torch.stack(nv_draws, dim=1)
 
+        # Support functions: one vector of M numbers per crystal
+        h_t = support_function(v_t, nv_t, u)  # (B, M)
+        h = torch.stack([support_function(v[:, k], nv[:, k], u) for k in range(n_samples)], dim=1)  # (B, K, M)
+
         # Distances: draw to target (B, K) and draw to draw (B, K, K)
-        d_vt = torch.stack([
+        d_vt = torch.stack([support_distance(h[:, k], h_t) for k in range(n_samples)], dim=1)
+        d_pp = pairwise_draw_distances(h)
+
+        # Old vertex error, draw to target only (B, K)
+        d_vt_nn = torch.stack([
             Manager._nn_vertex_distance(v[:, k], nv[:, k], v_t, nv_t) for k in range(n_samples)
         ], dim=1)
-        d_pp = pairwise_draw_distances(v, nv)
-        per_batch.append(per_image_metrics(d_vt, d_pp))
+        per_batch.append(per_image_metrics(d_vt, d_pp, d_vt_nn))
 
         if (i + 1) % 50 == 0 or i + 1 == n_batches:
             logger.info(f'Batch {i + 1}/{n_batches}')
