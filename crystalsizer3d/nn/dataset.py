@@ -466,6 +466,9 @@ class Dataset:
                     rotation_mode=self.dst_args.rotation_mode,
                 )
 
+            # Keep the origin in the original units (canonical if use_canonical_rotations is on), needed for the 3D vertices
+            origin_unnormalised = origin.copy()    
+            
             # Normalise the origin to [-1, 1] x 3, but scale together
             l_max = np.array([self.ds_stats[xyz]['max'] for xyz in 'xyz'])
             l_min = np.array([self.ds_stats[xyz]['min'] for xyz in 'xyz'])
@@ -508,7 +511,7 @@ class Dataset:
 
         # 3D vertices are transformed by the normalised transformation parameters
         if self.dst_args.train_3d:
-            origin_og = np.array(r_params['crystal']['origin'])
+            origin_og = origin_unnormalised  # must be the same origin as the one used for the target transformation
             scale_og = r_params['crystal']['scale']
             origin_new = params['transformation'][:3]
             scale_new = params['transformation'][3]
