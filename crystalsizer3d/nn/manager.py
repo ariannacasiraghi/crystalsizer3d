@@ -79,7 +79,7 @@ from crystalsizer3d.nn.models.transcoder_vae import TranscoderVAE
 from crystalsizer3d.nn.models.vit_pretrained import ViTPretrainedNet
 from crystalsizer3d.nn.models.vitvae import ViTVAE
 from crystalsizer3d.util.ema import EMA
-from crystalsizer3d.util.geometry import geodesic_distance
+from crystalsizer3d.util.geometry import geodesic_distance, sphere_directions, support_distance, support_function
 from crystalsizer3d.util.plots import plot_denoiser_samples, plot_generator_samples, plot_keypoint_detector_samples, \
     plot_training_samples
 from crystalsizer3d.util.polyhedron import calculate_polyhedral_vertices
@@ -133,6 +133,8 @@ class Manager:
         self.network_args = network_args
         # FGN: number of noise draws (copies) per image in training and testing; 1 = deterministic
         self.fgn_n_draws = 2 if network_args.hyperparameters.get('fgn_noise_dim', 0) > 0 else 1
+        # FGN: number of directions in the support function (crystal distance used in the energy score)
+        self.fgn_n_directions = 256
         self.generator_args = generator_args
         self.denoiser_args = denoiser_args
         self.keypoint_detector_args = keypoint_detector_args
@@ -2365,19 +2367,22 @@ class Manager:
 
         # FGN: fair energy score over the N draws of each image (rows i*N ... i*N+N-1 belong to image i)
         n = self.fgn_n_draws
-        if n > 1:
-            B = len(d_vt) // n
-            v_p = v_pred.reshape(B, n, v_pred.shape[1], 3)
-            nv_p = nv_pred.reshape(B, n)
-            accuracy = d_vt.reshape(B, n).mean(dim=1) # mean distance from the draws to the target, shape (B,): E‖X − y‖
-            pair_sum = 0.
-            n_pairs = 0
+        # Describe each crystal by its support function: one vector of M numbers per row
+        u = sphere_directions(self.fgn_n_directions, device=self.device)  # (M, 3)
+        h_pred = support_function(v_pred, nv_pred, u)  # (B*n, M)
+        h_target = support_function(v_target, nv_target, u)  # (B*n, M)
+
+        B = len(h_pred) // n
+        accuracy = support_distance(h_pred, h_target).reshape(B, n).mean(dim=1)  # mean distance from the draws to the target, shape (B,): E d(X, y)
+        h_p = h_pred.reshape(B, n, -1)  # (B, n, M)
+        pair_sum = 0.
+        n_pairs = 0
             for i in range(n):
                 for j in range(i + 1, n):
-                    pair_sum = pair_sum + self._nn_vertex_distance(v_p[:, i], nv_p[:, i], v_p[:, j], nv_p[:, j])
+                    pair_sum = pair_sum + support_distance(h_p[:, i], h_p[:, j])
                     n_pairs += 1
-            spread = pair_sum / n_pairs  # mean distance between draws, shape (B,): E‖X − X′‖
-            l_mindists = (accuracy - 0.5 * spread).mean() # loss: E‖X − y‖ − 0.5*E‖X − X′‖
+            spread = pair_sum / n_pairs  # mean distance between draws, shape (B,): E d(X, X′)
+            l_mindists = (accuracy - 0.5 * spread).mean()  # loss: E d(X, y) − 0.5*E d(X, X′)
         else:
             spread = None # no spread term for one draw
             l_mindists = l_vertices
