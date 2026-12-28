@@ -2367,16 +2367,17 @@ class Manager:
 
         # FGN: fair energy score over the N draws of each image (rows i*N ... i*N+N-1 belong to image i)
         n = self.fgn_n_draws
-        # Describe each crystal by its support function: one vector of M numbers per row
-        u = sphere_directions(self.fgn_n_directions, device=self.device)  # (M, 3)
-        h_pred = support_function(v_pred, nv_pred, u)  # (B*n, M)
-        h_target = support_function(v_target, nv_target, u)  # (B*n, M)
+        if n > 1:
+            # Describe each crystal by its support function: one vector of M numbers per row
+            u = sphere_directions(self.fgn_n_directions, device=self.device)  # (M, 3)
+            h_pred = support_function(v_pred, nv_pred, u)  # (B*n, M)
+            h_target = support_function(v_target, nv_target, u)  # (B*n, M)
 
-        B = len(h_pred) // n
-        accuracy = support_distance(h_pred, h_target).reshape(B, n).mean(dim=1)  # mean distance from the draws to the target, shape (B,): E d(X, y)
-        h_p = h_pred.reshape(B, n, -1)  # (B, n, M)
-        pair_sum = 0.
-        n_pairs = 0
+            B = len(h_pred) // n
+            accuracy = support_distance(h_pred, h_target).reshape(B, n).mean(dim=1)  # mean distance from the draws to the target, shape (B,): E d(X, y)
+            h_p = h_pred.reshape(B, n, -1)  # (B, n, M)
+            pair_sum = 0.
+            n_pairs = 0
             for i in range(n):
                 for j in range(i + 1, n):
                     pair_sum = pair_sum + support_distance(h_p[:, i], h_p[:, j])
