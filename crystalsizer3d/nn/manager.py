@@ -2386,7 +2386,14 @@ class Manager:
             l_mindists = (accuracy - 0.5 * spread).mean()  # loss: E d(X, y) − 0.5*E d(X, X′)
         else:
             spread = None # no spread term for one draw
-            l_mindists = l_vertices
+            if getattr(self.optimiser_args, 'use_support_distance', False):
+                # Same loss as FGN but without noise: with one draw, the energy score is just d(x, y)
+                u = sphere_directions(self.fgn_n_directions, device=self.device)  # (M, 3)
+                h_pred = support_function(v_pred, nv_pred, u)  # (B, M)
+                h_target = support_function(v_target, nv_target, u)  # (B, M)
+                l_mindists = support_distance(h_pred, h_target).mean()
+            else:
+                l_mindists = l_vertices  # nearest-neighbour vertex distance
 
         # Calculate the sinkhorn loss
         sinkhorn_loss = SamplesLoss('sinkhorn', p=2, blur=0.01)

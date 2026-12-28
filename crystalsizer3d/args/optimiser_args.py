@@ -57,6 +57,7 @@ class OptimiserArgs(BaseArgs):
             w_3d_v_sinkhorn: float = 1.0,
             w_3d_overshoot: float = 0.,
             w_3d_undershoot: float = 0.,
+            use_support_distance: bool = False,
             w_material: float = 1.0,
             w_light: float = 1.0,
             w_generator: float = 1.0,
@@ -155,6 +156,9 @@ class OptimiserArgs(BaseArgs):
         self.w_3d_v_sinkhorn = w_3d_v_sinkhorn
         self.w_3d_overshoot = w_3d_overshoot
         self.w_3d_undershoot = w_3d_undershoot
+        # Stored only when it is on, so that the run IDs (hashes) of the existing runs do not change
+        if use_support_distance:
+            self.use_support_distance = True
         self.w_material = w_material
         self.w_light = w_light
         self.w_generator = w_generator
@@ -261,6 +265,8 @@ class OptimiserArgs(BaseArgs):
                            help='Weight for overshoot component of the 3D loss (gets applied to the 3d loss before w_3d applied to the whole 3d loss).')
         group.add_argument('--w-3d-undershoot', type=float, default=0.,
                            help='Weight for undershoot component of the 3D loss (gets applied to the 3d loss before w_3d applied to the whole 3d loss).')
+        group.add_argument('--use-support-distance', type=str2bool, default=False,
+                            help='Deterministic network: use the support-function distance in the 3D loss instead of the nearest-neighbour vertex distance (FGN always uses it).')
         group.add_argument('--w-material', type=float, default=1.0,
                            help='Weight for material loss.')
         group.add_argument('--w-light', type=float, default=1.0,
