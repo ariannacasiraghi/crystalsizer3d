@@ -1492,12 +1492,11 @@ class Manager:
             for k, v in Y_target.items()
         }
 
-        # FGN: repeat each input image (X_target) N times, with copies adjacent (rows i*N ... i*N+N-1 belong to image i),
-        # so every copy gets its own noise vector ε in the forward pass. 
-        # The labels (Y_target) are repeated the same way, so that row j of the predictions still matches row j of the labels.
+        # FGN: N draws per image, with the draws adjacent (rows i*N ... i*N+N-1 belong to image i).
+        # The labels (Y_target) are repeated here, so that row j of the predictions matches row j of the labels.
+        # The images are not repeated: each draw has its own forward pass (see below).
         n_draws = self.fgn_n_draws
         if n_draws > 1:
-            X_target = X_target.repeat_interleave(n_draws, dim=0)
             if X_target_clean is not None:
                 X_target_clean = X_target_clean.repeat_interleave(n_draws, dim=0)
             Y_target = {
@@ -1507,7 +1506,13 @@ class Manager:
             }
 
         # Predict the parameters and calculate losses
-        Y_pred = self.predict(X_target)
+        if n_draws > 1:
+            # One forward pass per draw, each with its own noise. The draws of an image must not share a batch:
+            # BatchNorm would let them influence each other, but the energy score needs independent draws.
+            Y_draws = [self.predict(X_target) for _ in range(n_draws)]
+            Y_pred = {k: torch.stack([Y[k] for Y in Y_draws], dim=1).flatten(0, 1) for k in Y_draws[0]}
+        else:
+            Y_pred = self.predict(X_target)
         loss, metrics, X_pred2 = self.calculate_predictor_losses(Y_pred, Y_target, X_target_clean)
         outputs = {
             'Y_pred': {k: v.detach().cpu() for k, v in Y_pred.items()},
